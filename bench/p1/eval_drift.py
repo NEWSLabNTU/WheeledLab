@@ -21,6 +21,13 @@ A policy passes when at least 90 % of envs complete 3 laps with no off-track and
 the median peak controlled slip is at least 40 deg, and the mean speed is at least 1.2 m/s.
 
     python bench/p1/eval_drift.py --run-path <run dir> [--checkpoint N] [--envs 32] [--seconds 30] --out <json>
+
+094 P1 retry R0 (a diagnostic, never counted): each env's start, as its startup domain
+randomisation left it, goes into `per_env.start`: the material (static, dynamic friction,
+restitution) of every collision shape, every body's mass, every joint's damping and each
+actuator's damping, with their names, and the spawn pose. Reading them changes nothing.
+`--seed` sets the env seed; by default it is the task configuration's (42), as every eval
+before R0. The bar, the horizon and the per-env tests are unchanged.
 """
 from wheeledlab_rl.startup import startup
 import argparse
@@ -31,6 +38,8 @@ parser.add_argument("--checkpoint", type=int, default=None, help="default: the l
 parser.add_argument("--envs", type=int, default=32)
 parser.add_argument("--seconds", type=float, default=30.0)
 parser.add_argument("--out", required=True)
+parser.add_argument("--seed", type=int, default=None,
+                    help="the env seed (default: the task configuration's, 42)")
 parser.add_argument("--run-config", default="RSS_DRIFT_CONFIG",
                     help="the run config, rebuilt by name: a pickled one is tied to its Isaac Lab release")
 simulation_app, args_cli = startup(parser=parser)
@@ -66,6 +75,46 @@ def checkpoint(run_path, n):
     return it, by_it[it]
 
 
+def _read(fn):
+    """A per-env read for R0's record: the values as lists, or the error that stopped it (a
+    diagnostic must not end the eval)."""
+    try:
+        return fn()
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+def start_conditions(u, robot, p):
+    """Each env's start (094 P1 R0): what the startup randomisation drew, read back."""
+    import warp as wp
+
+    def material():
+        m = wp.to_torch(robot.root_view.get_material_properties()).float().cpu()
+        return {"static": m[..., 0].tolist(), "dynamic": m[..., 1].tolist(),
+                "restitution": m[..., 2].tolist()}
+
+    def shape_names():
+        v = robot.root_view
+        return list(getattr(v, "shape_names", None) or getattr(v, "shared_metatype").link_names)
+
+    def actuators():
+        return {name: torch.as_tensor(a.damping).float().cpu().tolist()
+                for name, a in robot.actuators.items()}
+
+    yaw = _read(lambda: robot.data.heading_w.torch.float().cpu().tolist())
+    return {
+        "material": _read(material),
+        "shape_names": _read(shape_names),
+        "body_names": list(robot.body_names),
+        "body_mass": _read(lambda: robot.data.body_mass.torch.float().cpu().tolist()),
+        "joint_names": list(robot.joint_names),
+        "joint_damping": _read(lambda: robot.data.joint_damping.torch.float().cpu().tolist()),
+        "actuator_damping": _read(actuators),
+        "spawn_xy": p.float().cpu().tolist(),
+        "spawn_yaw": yaw,
+    }
+
+
 def main():
     from isaaclab_tasks.utils.parse_cfg import load_cfg_from_registry
     import wheeledlab_rl.configs.runs as runs
@@ -82,6 +131,8 @@ def main():
     env_cfg.rewards.term_pens = None                    # it reads that termination
     env_cfg.curriculum = None                           # fixed reward weights; no effect on the policy
     env_cfg.episode_length_s = args_cli.seconds + 5.0   # no time-out inside the window
+    if args_cli.seed is not None:
+        env_cfg.seed = args_cli.seed
     env = gym.make(task, cfg=env_cfg)
     env.action_space.low, env.action_space.high = -1.0, 1.0
     env = RslRlVecEnvWrapper(ClipAction(env))
@@ -101,6 +152,7 @@ def main():
         return p
 
     obs = env.get_observations()
+    start = start_conditions(u, robot, planar())
     p0 = planar()
     ang_prev = torch.atan2(p0[:, 1], p0[:, 0])
     ang_total = torch.zeros(n, device=dev)
@@ -136,13 +188,13 @@ def main():
     mean_speed = (speed_sum / steps).cpu()
     res = dict(
         run_path=os.path.abspath(args_cli.run_path), checkpoint=it, envs=n, seconds=args_cli.seconds,
-        step_dt=dt, bar=BAR,
+        step_dt=dt, bar=BAR, seed=env_cfg.seed,
         share_clean=float(clean.float().mean()), laps_median=float(laps.median()),
         laps_min=float(laps.min()), off_track=int(off.sum()), spun=int(spun.sum()),
         slip_deg_median=float(slip_deg.median()), slip_deg_max=float(slip_deg.max()),
         speed_mean=float(mean_speed.mean()),
         per_env=dict(laps=laps.tolist(), off=off.tolist(), spun=spun.tolist(),
-                     slip_deg=slip_deg.tolist(), speed=mean_speed.tolist()),
+                     slip_deg=slip_deg.tolist(), speed=mean_speed.tolist(), start=start),
     )
     res["passed"] = bool(res["share_clean"] >= BAR["share_clean"] and res["slip_deg_median"] >= BAR["slip_deg"]
                          and res["speed_mean"] >= BAR["speed"])
