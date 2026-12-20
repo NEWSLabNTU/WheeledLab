@@ -15,7 +15,7 @@
 # counts as busy. A process of the run's own group on any other GPU stops the run too (the terms
 # exclude them); another job of the same Unix user is told apart by its process group.
 set -euo pipefail
-stage=${1:?usage: run_r1.sh check|smoke|seeds <out-dir>}
+stage=${1:?usage: run_r1.sh check|parse|smoke|seeds <out-dir>}
 out=${2:?usage: run_r1.sh <stage> <out-dir>}
 GPU_UUID=${GPU_UUID:?the one GPU the terms allow, by UUID}
 PY=${PY:-/var/tmp/aeon/isaac-sim-4.5/venv/bin/python}
@@ -28,7 +28,8 @@ mkdir -p "$out/$stage"
 LOG=$out/$stage/run.log
 say() { echo "$(date -Is) $*" | tee -a "$LOG"; }
 tag=$(basename "$(cd "$out" && pwd)")
-KIT=(--kit_args "--/renderer/multiGpu/enabled=false")
+# one token: argparse takes a separate value starting with "-" for an option (smoke 2, 118)
+KIT=(--kit_args=--/renderer/multiGpu/enabled=false)
 
 pids_on() {   # every process on GPU $1 (compute and graphics), one "pid:user:comm" a line
     local q p; q=$(nvidia-smi -i "$1" -q -d PIDS 2>/dev/null) || return 1
@@ -101,11 +102,21 @@ watched() {   # <name> <log> <cmd...>
     return "$e"
 }
 run_dir() { echo "source/wheeledlab_rl/logs/p1r1-$tag-$stage-$1"; }
+# the exact command lines; the parse stage reads them through argparse alone
+train_argv() {   # <name> <seed> <envs> <iterations>
+    ARGV=("$PY" source/wheeledlab_rl/scripts/train_rl.py "${KIT[@]}" -r RSS_DRIFT_CONFIG
+          train.log.no_wandb=True train.log.video=False agent.seed="$2" env_setup.num_envs="$3"
+          train.num_iterations="$4" train.log.run_name="p1r1-$tag-$stage-$1")
+}
+eval_argv() {    # <name>
+    ARGV=("$PY" bench/p1/eval_drift.py "${KIT[@]}" --run-path "$(run_dir "$1")"
+          --out "$out/$stage/$1.eval.json")
+}
 evaluate() {   # <name>
     local rd; rd=$(run_dir "$1")
     [ -d "$rd/models" ] || { say "$1: no checkpoints in $rd"; return 1; }
-    watched "$1-eval" "$out/$stage/$1.eval.log" env -u DISPLAY "$PY" bench/p1/eval_drift.py "${KIT[@]}" \
-        --run-path "$rd" --out "$out/$stage/$1.eval.json" || return $?
+    eval_argv "$1"
+    watched "$1-eval" "$out/$stage/$1.eval.log" env -u DISPLAY "${ARGV[@]}" || return $?
     grep EVAL "$out/$stage/$1.eval.log" | cut -c1-400 | tee -a "$LOG"
 }
 one() {   # <name> <seed> <envs> <iterations>: wait, train, wait, eval
@@ -113,10 +124,8 @@ one() {   # <name> <seed> <envs> <iterations>: wait, train, wait, eval
     if [ -f "$out/$stage/$name.eval.json" ]; then say "$name: done already"; return 0; fi
     [ ! -e "$(run_dir "$name")" ] || { say "$name: $(run_dir "$name") exists from an earlier attempt; not reused"; return 3; }
     wait_free
-    watched "$name-train" "$out/$stage/$name.train.log" env -u DISPLAY "$PY" \
-        source/wheeledlab_rl/scripts/train_rl.py "${KIT[@]}" -r RSS_DRIFT_CONFIG train.log.no_wandb=True \
-        train.log.video=False agent.seed="$2" env_setup.num_envs="$3" train.num_iterations="$4" \
-        train.log.run_name="p1r1-$tag-$stage-$name" \
+    train_argv "$@"
+    watched "$name-train" "$out/$stage/$name.train.log" env -u DISPLAY "${ARGV[@]}" \
         || { rc=$?; [ $rc = 90 ] && echo VOID > "$out/$stage/$name.VOID"; return $rc; }
     wait_free
     evaluate "$name" || { rc=$?; [ $rc = 90 ] && echo VOID > "$out/$stage/$name.eval.VOID"; return $rc; }
@@ -134,6 +143,13 @@ print("torch", torch.__version__, "cuda", torch.version.cuda, "visible", torch.c
 print("fork", subprocess.run(["git", "log", "-1", "--format=%H %s"], capture_output=True, text=True).stdout.strip())
 PY
     } 2>&1 | tee "$out/check/check.txt"
+    ;;
+parse)   # no GPU, no Kit: the smoke's and seed 1's exact command lines through argparse alone
+    for spec in "smoke 1 64 3" "seed1 1 1024 5000"; do
+        set -- $spec
+        train_argv "$@"; "$PY" bench/p1/r1/dry_parse.py train "${ARGV[@]:1}" | tee -a "$LOG"
+        eval_argv "$1";  "$PY" bench/p1/r1/dry_parse.py eval "${ARGV[@]:1}" | tee -a "$LOG"
+    done
     ;;
 smoke)   # not counted: 3 iterations at 64 envs, then the eval on its model_0.pt
     one smoke 1 64 3
