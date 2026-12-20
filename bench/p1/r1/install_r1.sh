@@ -53,11 +53,15 @@ guard torch 8
 guard isaacsim 25
 "$PY" -m pip install 'isaacsim[all,extscache]==4.5.0' --extra-index-url https://pypi.nvidia.com >> "$log/install.log" 2>&1
 
-# -- Isaac Lab v2.0.2, rsl_rl only (the other frameworks are unused here)
+# -- Isaac Lab v2.0.2, its extensions, and isaaclab_rl with every framework: isaaclab_rl's
+#    __init__ imports all its wrappers (rl_games, sb3, skrl, rsl_rl), so `from isaaclab_rl.rsl_rl
+#    import ...` needs them all, as upstream's README's `./isaaclab.sh -i` installs them (R1 smoke 3;
+#    isaaclab_mimic's robomimic extra is left out: nothing here uses it)
 guard isaaclab 4
 git clone -q --depth 1 --branch "$LAB_TAG" https://github.com/isaac-sim/IsaacLab.git "$LAB"
 [ "$(git -C "$LAB" rev-parse HEAD)" = "$LAB_SHA" ] || { say "STOP: $LAB_TAG is not $LAB_SHA"; exit 3; }
 ( export PATH=$SIM/venv/bin:$PATH VIRTUAL_ENV=$SIM/venv; cd "$LAB" && ./isaaclab.sh -i rsl_rl ) >> "$log/install.log" 2>&1
+"$PY" -m pip install -e "$LAB/source/isaaclab_rl[all]" >> "$log/install.log" 2>&1
 
 # -- WheeledLab: upstream a5017ce plus bench/p1 (this branch); the four packages as upstream's README
 guard wheeledlab 2
@@ -74,7 +78,7 @@ import importlib.metadata as m
 print("releases", {p: m.version(p) for p in ("isaacsim", "isaaclab", "isaaclab_rl", "rsl-rl-lib",
       "torch", "gymnasium", "wheeledlab", "wheeledlab_rl", "wheeledlab_tasks")})
 PY
-for v in 'rsl-rl-lib==2\.3\.3' 'gymnasium==1\.0\.0' 'torch==2\.5\.1(\+cu121)?' 'isaacsim==4\.5\.0'; do   # torch's wheel adds +cu121
+for v in 'rsl-rl-lib==2\.3\.3' 'gymnasium==1\.0\.0' 'torch==2\.5\.1(\+cu121)?' 'isaacsim==4\.5\.0(\.0)?'; do   # torch's wheel adds +cu121
     grep -qiE "^$v\$" "$log/pip-freeze.txt" || { say "STOP: $v not what pip installed"; exit 5; }
 done
 say "WheeledLab $(git -C "$WL" log -1 --format='%H %s'); Isaac Lab $(git -C "$LAB" rev-parse HEAD)"
