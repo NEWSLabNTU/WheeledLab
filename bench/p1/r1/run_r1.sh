@@ -11,7 +11,8 @@
 # with no other user's process on it, rechecked at launch; if another user's process appears
 # during a run, the run's process group is stopped and that run is void (seeds stage: the seed
 # is marked VOID and the stage stops). Root's and gdm's Xorg are not users. A failed query
-# counts as busy. A process of ours on any other GPU stops the run too (the terms exclude them).
+# counts as busy. A process of the run's own group on any other GPU stops the run too (the terms
+# exclude them); another job of the same Unix user is told apart by its process group.
 set -euo pipefail
 stage=${1:?usage: run_r1.sh check|smoke|seeds <out-dir>}
 out=${2:?usage: run_r1.sh <stage> <out-dir>}
@@ -39,16 +40,22 @@ busy() {      # anything but Xorg on our GPU (before a launch); "query-failed" w
     local l; l=$(pids_on "$GPU_UUID") || { echo query-failed; return; }
     grep -v -E "^$|$XORG" <<<"$l" | tr '\n' ' ' || true
 }
-others() {    # other users' processes on our GPU (during a run)
-    local l; l=$(pids_on "$GPU_UUID") || { echo query-failed; return; }
-    grep -v -E "^$|^[0-9]+:$(id -un):|$XORG" <<<"$l" | tr '\n' ' ' || true
+in_group() {  # the "pid:user:comm" lines (stdin) whose pid is in process group $1
+    local x; while IFS= read -r x; do
+        [ -n "$x" ] && [ "$(ps -o pgid= -p "${x%%:*}" 2>/dev/null | tr -d ' ')" = "$1" ] && echo "$x"
+    done; return 0
 }
-ours_elsewhere() {   # our processes on any GPU but ours
+others() {    # during a run in group $1: anything on our GPU outside that group but Xorg
+    # (another job of the same Unix user counts too: the terms are about who shares the GPU)
+    local l; l=$(pids_on "$GPU_UUID") || { echo query-failed; return; }
+    grep -v -E "^$|$XORG" <<<"$l" | grep -v -F -x -f <(in_group "$1" <<<"$l") | tr '\n' ' ' || true
+}
+ours_elsewhere() {   # processes of run group $1 on any GPU but ours
     local u l
     for u in $(nvidia-smi --query-gpu=uuid --format=csv,noheader); do
         [ "$u" = "$GPU_UUID" ] && continue
         l=$(pids_on "$u") || continue
-        grep -E "^[0-9]+:$(id -un):" <<<"$l" | tr '\n' ' ' || true
+        in_group "$1" <<<"$l" | tr '\n' ' '
     done
 }
 wait_free() {   # FREE_S continuous seconds with nothing but Xorg on the GPU, rechecked at launch
@@ -77,7 +84,7 @@ watched() {   # <name> <log> <cmd...>
     say "$name: start pgid $pid"
     while kill -0 "$pid" 2>/dev/null; do
         sleep 15
-        o=$(others); e=$(ours_elsewhere)
+        o=$(others "$pid"); e=$(ours_elsewhere "$pid")
         if [ -n "$o" ] || [ -n "$e" ]; then
             kill -TERM -- "-$pid" 2>/dev/null || true; sleep 20; kill -KILL -- "-$pid" 2>/dev/null || true
             say "$name: VOID other user [$o] ours elsewhere [$e]; pgid $pid stopped"
