@@ -10,7 +10,8 @@
 # The GPU terms (the host's user's): only GPU_UUID; a run starts after 10 continuous minutes
 # with no other user's process on it, rechecked at launch; if another user's process appears
 # during a run, the run's process group is stopped and that run is void (seeds stage: the seed
-# is marked VOID and the stage stops). Root's and gdm's Xorg are not users. A failed query
+# is marked VOID and the stage stops). The display processes (root's Xorg, gdm's Xorg and gnome-shell, by owner and
+# command name) are not users; each launch logs which ones it saw. A failed query
 # counts as busy. A process of the run's own group on any other GPU stops the run too (the terms
 # exclude them); another job of the same Unix user is told apart by its process group.
 set -euo pipefail
@@ -35,7 +36,7 @@ pids_on() {   # every process on GPU $1 (compute and graphics), one "pid:user:co
         echo "$p:$(ps -o user= -p "$p" 2>/dev/null | tr -d ' '):$(ps -o comm= -p "$p" 2>/dev/null)"
     done
 }
-XORG='^[0-9]+:(root|gdm):Xorg$'
+XORG='^[0-9]+:(root:Xorg|gdm:Xorg|gdm:gnome-shell)$'   # display processes, exact owner:comm
 busy() {      # anything but Xorg on our GPU (before a launch); "query-failed" when the query fails
     local l; l=$(pids_on "$GPU_UUID") || { echo query-failed; return; }
     grep -v -E "^$|$XORG" <<<"$l" | tr '\n' ' ' || true
@@ -44,6 +45,10 @@ in_group() {  # the "pid:user:comm" lines (stdin) whose pid is in process group 
     local x; while IFS= read -r x; do
         [ -n "$x" ] && [ "$(ps -o pgid= -p "${x%%:*}" 2>/dev/null | tr -d ' ')" = "$1" ] && echo "$x"
     done; return 0
+}
+exempt() {    # the display processes on our GPU now (logged at each launch)
+    local l; l=$(pids_on "$GPU_UUID") || return 0
+    grep -E "$XORG" <<<"$l" | tr '\n' ' ' || true
 }
 others() {    # during a run in group $1: anything on our GPU outside that group but Xorg
     # (another job of the same Unix user counts too: the terms are about who shares the GPU)
@@ -68,7 +73,7 @@ wait_free() {   # FREE_S continuous seconds with nothing but Xorg on the GPU, re
             [ -n "$since" ] || since=$now
             if (( now - since >= FREE_S )); then
                 b=$(busy)
-                [ -z "$b" ] && { say "gpu free since $(date -d @"$since" -Is), recheck clean"; return 0; }
+                [ -z "$b" ] && { say "gpu free since $(date -d @"$since" -Is), recheck clean; display processes exempt: [$(exempt)]"; return 0; }
                 since=""; continue
             fi
         fi
