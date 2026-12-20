@@ -22,7 +22,12 @@ PY=${PY:-/var/tmp/aeon/isaac-sim-4.5/venv/bin/python}
 FREE_S=${FREE_S:-600}
 here=$(cd "$(dirname "$0")/../../.." && pwd)        # the WheeledLab checkout
 cd "$here"
-export OMNI_KIT_ACCEPT_EULA=YES PYTHONNOUSERSITE=1 CUDA_VISIBLE_DEVICES=$GPU_UUID
+export OMNI_KIT_ACCEPT_EULA=YES PYTHONNOUSERSITE=1
+# CUDA sees the GPU by its index in PCI bus order, resolved from GPU_UUID at each launch
+# (set_gpu). The UUID form made Kit's gpu.foundation skip every card as "CUDA being in bad
+# state" (smoke 4, 118). nvidia-smi numbers GPUs in PCI bus order, so its index is CUDA's under
+# CUDA_DEVICE_ORDER=PCI_BUS_ID.
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/nvidia_icd.json}
 mkdir -p "$out/$stage"
 LOG=$out/$stage/run.log
@@ -122,15 +127,41 @@ evaluate() {   # <name>
     watched "$1-eval" "$out/$stage/$1.eval.log" env -u DISPLAY "${ARGV[@]}" || return $?
     grep EVAL "$out/$stage/$1.eval.log" | cut -c1-400 | tee -a "$LOG"
 }
+gpu_index() {   # GPU_UUID's nvidia-smi index (PCI bus order), or nothing
+    nvidia-smi --query-gpu=index,uuid --format=csv,noheader 2>/dev/null \
+        | awk -F', ' -v u="$GPU_UUID" '$2 == u {print $1}'
+}
+set_gpu() {     # CUDA_VISIBLE_DEVICES = GPU_UUID's index, resolved now
+    local i; i=$(gpu_index)
+    [ -n "$i" ] || { say "STOP: $GPU_UUID is not among this host's GPUs"; return 3; }
+    export CUDA_VISIBLE_DEVICES=$i
+    say "gpu $GPU_UUID is index $i (CUDA_DEVICE_ORDER=PCI_BUS_ID, CUDA_VISIBLE_DEVICES=$i)"
+}
+cuda_check() {  # inside the slot, before Kit: CUDA sees exactly one device, and it is GPU_UUID
+    local line rc=0
+    line=$(GPU_UUID=$GPU_UUID timeout 60 "$PY" - 2>&1 <<'PY'
+import os, sys, torch
+n = torch.cuda.device_count()
+p = torch.cuda.get_device_properties(0) if n else None
+uuid = f"GPU-{p.uuid}" if p else ""
+print(f"CUDA devices={n} name={p.name if p else ''} uuid={uuid}")
+sys.exit(0 if n == 1 and uuid == os.environ["GPU_UUID"] else 1)
+PY
+) || rc=$?
+    say "cuda check: $(tail -1 <<<"$line") (exit $rc)"
+    [ "$rc" = 0 ] || { say "STOP: CUDA does not see $GPU_UUID alone"; return 3; }
+}
 one() {   # <name> <seed> <envs> <iterations>: wait, train, wait, eval
     local name=$1 rc
     if [ -f "$out/$stage/$name.eval.json" ]; then say "$name: done already"; return 0; fi
     [ ! -e "$(run_dir "$name")" ] || { say "$name: $(run_dir "$name") exists from an earlier attempt; not reused"; return 3; }
     wait_free
+    set_gpu && cuda_check || return $?
     train_argv "$@"
     watched "$name-train" "$out/$stage/$name.train.log" env -u DISPLAY "${ARGV[@]}" \
         || { rc=$?; [ $rc = 90 ] && echo VOID > "$out/$stage/$name.VOID"; return $rc; }
     wait_free
+    set_gpu && cuda_check || return $?
     evaluate "$name" || { rc=$?; [ $rc = 90 ] && echo VOID > "$out/$stage/$name.eval.VOID"; return $rc; }
 }
 
@@ -149,6 +180,8 @@ PY
     ;;
 parse)   # no GPU, no Kit: the smoke's and seed 1's exact command lines through argparse alone
     "$PY" bench/p1/r1/dry_parse.py deps | tee -a "$LOG"
+    i=$(gpu_index); say "GPUINDEX $GPU_UUID -> ${i:-none} (CUDA_DEVICE_ORDER=PCI_BUS_ID; no CUDA started)"
+    [ -n "$i" ] || exit 3
     for spec in "smoke 1 64 3" "seed1 1 1024 5000"; do
         set -- $spec
         train_argv "$@"; "$PY" bench/p1/r1/dry_parse.py train "${ARGV[@]:1}" | tee -a "$LOG"
