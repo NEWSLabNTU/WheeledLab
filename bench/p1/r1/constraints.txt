@@ -1,0 +1,8 @@
+# 094 P1 R1: the versions upstream a5017ce ran with, pinned where it left them open.
+# rsl-rl-lib: upstream asks >=2.3.0, but its runner (utils/modified_rsl_rl_runner.py) copies
+# rsl-rl 2.3's learn() loop: update() returns a dict (2.3; a tuple in 2.2) and the loop calls
+# act(obs, critic_obs) (gone in 3.0). 2.3.3 is the last 2.3 release; 2.3.0-2.3.3 differ only in RND.
+rsl-rl-lib==2.3.3
+gymnasium==1.0.0
+torch==2.5.1
+torchvision==0.20.1
