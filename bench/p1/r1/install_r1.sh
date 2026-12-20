@@ -20,7 +20,8 @@ WL_REPO=https://github.com/NEWSLabNTU/WheeledLab.git
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$log"
 say() { echo "$(date -Is) $*" | tee -a "$log/install.log"; }
-kib() { du -sxk "$@" 2>/dev/null | awk '{s+=$1} END {print s+0}'; }
+trap 'rc=$?; say "STOP: line $LINENO exited $rc (see the lines above in this log)"' ERR
+kib() { { du -sxk "$@" 2>/dev/null || true; } | awk '{s+=$1} END {print s+0}'; }   # a missing path counts 0
 kit0=$(kib ~/.cache/ov ~/.local/share/ov)
 used_gb() { echo $(( ($(kib "$SIM" "$LAB" "$WL") + $(kib ~/.cache/ov ~/.local/share/ov) - kit0) / 1048576 )); }
 free_gb() { df -Pk / | awk 'NR==2 {print int($4/1048576)}'; }
@@ -73,8 +74,8 @@ import importlib.metadata as m
 print("releases", {p: m.version(p) for p in ("isaacsim", "isaaclab", "isaaclab_rl", "rsl-rl-lib",
       "torch", "gymnasium", "wheeledlab", "wheeledlab_rl", "wheeledlab_tasks")})
 PY
-for v in rsl-rl-lib==2.3.3 gymnasium==1.0.0 torch==2.5.1 isaacsim==4.5.0; do
-    grep -qix "$v" "$log/pip-freeze.txt" || { say "STOP: $v not what pip installed"; exit 5; }
+for v in 'rsl-rl-lib==2\.3\.3' 'gymnasium==1\.0\.0' 'torch==2\.5\.1(\+cu121)?' 'isaacsim==4\.5\.0'; do   # torch's wheel adds +cu121
+    grep -qiE "^$v\$" "$log/pip-freeze.txt" || { say "STOP: $v not what pip installed"; exit 5; }
 done
 say "WheeledLab $(git -C "$WL" log -1 --format='%H %s'); Isaac Lab $(git -C "$LAB" rev-parse HEAD)"
 say "DONE sizes: SIM $(( $(kib "$SIM") / 1048576 )) GB, LAB $(( $(kib "$LAB") / 1048576 )) GB, WL $(( $(kib "$WL") / 1048576 )) GB, Kit caches +$(( ($(kib ~/.cache/ov ~/.local/share/ov) - kit0) / 1048576 )) GB; total $(used_gb) GB; / free $(free_gb) GB"
