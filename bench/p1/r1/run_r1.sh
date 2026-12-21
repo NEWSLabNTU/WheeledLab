@@ -17,12 +17,20 @@
 # saw. A failed query, or a GPU list that is empty or not EXPECT_GPUS long, counts as busy.
 # Another job of the same Unix user is told apart by its process group. The smoke stage is one
 # training iteration at 64 envs and no eval: it stops once Kit is up and one step has run.
+# A stage passes only on output, not on an exit status alone: Kit exits 0 after a Python
+# exception in the script (smoke 7 died importing wandb and reported "end exit 0"). Training
+# must leave its last checkpoint (models/model_<n>.pt, n the last multiple of SAVE_EVERY below
+# the iteration count: model_0.pt for the smoke, model_4950.pt for a seed), evaluation its
+# <name>.eval.json. Environment pin: setuptools==80.10.2 (constraints.txt), because upstream's
+# wandb 0.12 imports pkg_resources, which setuptools removed in 82.0.0; the check stage
+# imports both.
 set -euo pipefail
 stage=${1:?usage: run_r1.sh check|parse|smoke|seeds <out-dir>}
 out=${2:?usage: run_r1.sh <stage> <out-dir>}
 EXPECT_GPUS=${EXPECT_GPUS:-2}
 PY=${PY:-/var/tmp/aeon/isaac-sim-4.5/venv/bin/python}
 FREE_S=${FREE_S:-600}
+SAVE_EVERY=50   # upstream's save_interval (drifting/config/agents/mushr/rsl_rl_ppo_cfg.py)
 here=$(cd "$(dirname "$0")/../../.." && pwd)        # the WheeledLab checkout
 cd "$here"
 export OMNI_KIT_ACCEPT_EULA=YES PYTHONNOUSERSITE=1
@@ -134,6 +142,17 @@ evaluate() {   # <name>
     eval_argv "$1"
     watched "$1-eval" "$out/$stage/$1.eval.log" env -u DISPLAY "${ARGV[@]}" || return $?
     grep EVAL "$out/$stage/$1.eval.log" | cut -c1-400 | tee -a "$LOG"
+    [ -s "$out/$stage/$1.eval.json" ] || { say "$1-eval: FAIL exit 0 but no $1.eval.json; $(why "$out/$stage/$1.eval.log")"; return 4; }
+}
+why() {      # <log>: the first error line a script left, or that there was none
+    local l; l=$(grep -m1 -E '^[A-Za-z_.]*(Error|Exception)\b' "$1" 2>/dev/null | cut -c1-200 || true)
+    [ -n "$l" ] || l=$(grep -m1 '^Traceback' "$1" 2>/dev/null | cut -c1-200 || true)
+    echo "first error: ${l:-none found}"
+}
+trained() {  # <name> <iterations>: the trainer's last checkpoint exists
+    local ck; ck="$(run_dir "$1")/models/model_$(( ($2 - 1) / SAVE_EVERY * SAVE_EVERY )).pt"
+    [ -s "$ck" ] || { say "$1-train: FAIL exit 0 but no $ck; $(why "$out/$stage/$1.train.log")"; return 4; }
+    say "$1-train: ok, $ck"
 }
 one() {   # <name> <seed> <envs> <iterations> [noeval]: wait, train, wait, eval
     local name=$1 rc
@@ -143,6 +162,7 @@ one() {   # <name> <seed> <envs> <iterations> [noeval]: wait, train, wait, eval
     train_argv "$1" "$2" "$3" "$4"
     watched "$name-train" "$out/$stage/$name.train.log" env -u DISPLAY "${ARGV[@]}" \
         || { rc=$?; [ $rc = 90 ] && echo VOID > "$out/$stage/$name.VOID"; return $rc; }
+    trained "$name" "$4" || return 4
     [ "${5:-}" != noeval ] || return 0
     wait_free
     evaluate "$name" || { rc=$?; [ $rc = 90 ] && echo VOID > "$out/$stage/$name.eval.VOID"; return $rc; }
@@ -154,7 +174,9 @@ check)
       "$PY" - <<'PY'
 import importlib.metadata as m, subprocess, torch
 print("releases", {p: m.version(p) for p in ("isaacsim", "isaaclab", "isaaclab_rl", "rsl-rl-lib",
-      "torch", "gymnasium", "wheeledlab", "wheeledlab_rl", "wheeledlab_tasks")})
+      "torch", "gymnasium", "wheeledlab", "wheeledlab_rl", "wheeledlab_tasks", "setuptools", "wandb")})
+import pkg_resources, wandb   # upstream's video recorder imports wandb, and wandb 0.12 pkg_resources
+print("imports pkg_resources wandb ok")
 print("torch", torch.__version__, "cuda", torch.version.cuda, "visible", torch.cuda.device_count(),
       torch.cuda.get_device_name(0))
 print("fork", subprocess.run(["git", "log", "-1", "--format=%H %s"], capture_output=True, text=True).stdout.strip())
@@ -172,7 +194,7 @@ parse)   # no GPU, no Kit: the smoke's and seed 1's exact command lines through 
     done
     ;;
 smoke)   # not counted: Kit up and one training iteration at 64 envs, then it stops; no eval
-    one smoke 1 64 1 noeval
+    one smoke 1 64 1 noeval && say "smoke: ok"
     ;;
 seeds)
     say "seeds stage: fork $(git log -1 --format=%H), PREDICTION-R1 sha256 ${PRED_SHA:-unset}"
