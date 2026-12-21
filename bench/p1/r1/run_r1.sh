@@ -22,8 +22,9 @@
 # must leave its last checkpoint (models/model_<n>.pt, n the last multiple of SAVE_EVERY below
 # the iteration count: model_0.pt for the smoke, model_4950.pt for a seed), evaluation its
 # <name>.eval.json. Environment pin: setuptools==80.10.2 (constraints.txt), because upstream's
-# wandb 0.12 imports pkg_resources, which setuptools removed in 82.0.0; the check stage
-# imports both.
+# wandb 0.12 imports pkg_resources, which setuptools removed in 82.0.0; and sentry-sdk==2.78.0,
+# because wandb 0.12 uses sentry_sdk.Hub, which sentry-sdk removed in 3.0.0. The check stage
+# (CPU only) imports every module train and eval load (import_sweep.py) and runs pip check.
 set -euo pipefail
 stage=${1:?usage: run_r1.sh check|parse|smoke|seeds <out-dir>}
 out=${2:?usage: run_r1.sh <stage> <out-dir>}
@@ -169,19 +170,24 @@ one() {   # <name> <seed> <envs> <iterations> [noeval]: wait, train, wait, eval
 }
 
 case $stage in
-check)
+check)   # CPU only (CUDA hidden, no Kit): versions, the import sweep, pip check; exits 1 on a FAIL
+    rc=0
     { nvidia-smi --query-gpu=index,uuid,name,driver_version,memory.total --format=csv,noheader
-      "$PY" - <<'PY'
+      CUDA_VISIBLE_DEVICES="" "$PY" - <<'PY'
 import importlib.metadata as m, subprocess, torch
 print("releases", {p: m.version(p) for p in ("isaacsim", "isaaclab", "isaaclab_rl", "rsl-rl-lib",
-      "torch", "gymnasium", "wheeledlab", "wheeledlab_rl", "wheeledlab_tasks", "setuptools", "wandb")})
-import pkg_resources, wandb   # upstream's video recorder imports wandb, and wandb 0.12 pkg_resources
-print("imports pkg_resources wandb ok")
-print("torch", torch.__version__, "cuda", torch.version.cuda, "visible", torch.cuda.device_count(),
-      torch.cuda.get_device_name(0))
+      "torch", "gymnasium", "wheeledlab", "wheeledlab_rl", "wheeledlab_tasks", "setuptools", "wandb",
+      "sentry-sdk")})
+import pkg_resources, sentry_sdk, wandb   # wandb 0.12: pkg_resources and sentry_sdk.Hub
+print("imports pkg_resources sentry_sdk wandb ok; sentry_sdk.Hub", hasattr(sentry_sdk, "Hub"))
+print("torch", torch.__version__, "built for cuda", torch.version.cuda, "(no CUDA started)")
 print("fork", subprocess.run(["git", "log", "-1", "--format=%H %s"], capture_output=True, text=True).stdout.strip())
 PY
-    } 2>&1 | tee "$out/check/check.txt"
+    } 2>&1 | tee "$out/check/check.txt" || rc=1
+    "$PY" bench/p1/r1/import_sweep.py "$here" 2>&1 | tee -a "$out/check/check.txt" || rc=1
+    "$PY" -m pip check 2>&1 | sed 's/^/PIPCHECK /' | tee -a "$out/check/check.txt" || rc=1
+    say "check: $([ $rc = 0 ] && echo ok || echo FAIL) (check.txt)"
+    exit $rc
     ;;
 parse)   # no GPU, no Kit: the smoke's and seed 1's exact command lines through argparse alone
     "$PY" bench/p1/r1/dry_parse.py deps | tee -a "$LOG"

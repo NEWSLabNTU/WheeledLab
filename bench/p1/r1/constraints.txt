@@ -10,3 +10,7 @@ torchvision==0.20.1
 # off) needs pkg_resources, which setuptools removed in 82.0.0 (81.0.0 still ships it, with a
 # warning); 80.10.2 is the last 80.x. An environment pin, no code change (smoke 7, 118).
 setuptools==80.10.2
+# sentry-sdk: wandb 0.12 (wandb/util.py) uses sentry_sdk.Hub, which 3.0.0 removed; 2.78.0, the
+# last 2.x, still has it (deprecated). Checked in the wheels, and wandb 0.12.21 imports with it.
+# isaaclab_rl[all]'s extras install had brought in 3.1.0. An environment pin, no code change.
+sentry-sdk==2.78.0
