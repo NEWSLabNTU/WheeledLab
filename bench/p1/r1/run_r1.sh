@@ -5,28 +5,30 @@
 # Upstream's runner saves every 50 iterations and not at the end, so the last is model_4950.pt
 # (11-28's rsl-rl 5 runner saved model_4999.pt); upstream writes no training curves with wandb off.
 #
-#   GPU_UUID=<uuid> bash bench/p1/r1/run_r1.sh check|smoke|seeds <out-dir>
+#   bash bench/p1/r1/run_r1.sh check|parse|smoke|seeds <out-dir>
 #
-# The GPU terms (the host's user's): only GPU_UUID; a run starts after 10 continuous minutes
-# with no other user's process on it, rechecked at launch; if another user's process appears
-# during a run, the run's process group is stopped and that run is void (seeds stage: the seed
-# is marked VOID and the stage stops). The display processes (root's Xorg, gdm's Xorg and gnome-shell, by owner and
-# command name) are not users; each launch logs which ones it saw. A failed query
-# counts as busy. A process of the run's own group on any other GPU stops the run too (the terms
-# exclude them); another job of the same Unix user is told apart by its process group.
+# The GPU terms (the host's user's, option A): CUDA_VISIBLE_DEVICES is left unset, so Kit may
+# use every GPU, and the terms cover all of them (EXPECT_GPUS, default 2: GPU0 and GPU1). A run
+# starts after 10 continuous minutes with no other user's process on any of them, rechecked at
+# launch; if another user's process appears on any of them during a run, the run's process
+# group is stopped (by its leader's pid, which is the pgid) and that run is void (seeds stage:
+# the seed is marked VOID and the stage stops). The display processes (root's Xorg, gdm's Xorg
+# and gnome-shell, by owner and command name) are not users; each launch logs which ones it
+# saw. A failed query, or a GPU list that is empty or not EXPECT_GPUS long, counts as busy.
+# Another job of the same Unix user is told apart by its process group. The smoke stage is one
+# training iteration at 64 envs and no eval: it stops once Kit is up and one step has run.
 set -euo pipefail
 stage=${1:?usage: run_r1.sh check|parse|smoke|seeds <out-dir>}
 out=${2:?usage: run_r1.sh <stage> <out-dir>}
-GPU_UUID=${GPU_UUID:?the one GPU the terms allow, by UUID}
+EXPECT_GPUS=${EXPECT_GPUS:-2}
 PY=${PY:-/var/tmp/aeon/isaac-sim-4.5/venv/bin/python}
 FREE_S=${FREE_S:-600}
 here=$(cd "$(dirname "$0")/../../.." && pwd)        # the WheeledLab checkout
 cd "$here"
 export OMNI_KIT_ACCEPT_EULA=YES PYTHONNOUSERSITE=1
-# CUDA sees the GPU by its index in PCI bus order, resolved from GPU_UUID at each launch
-# (set_gpu). The UUID form made Kit's gpu.foundation skip every card as "CUDA being in bad
-# state" (smoke 4, 118). nvidia-smi numbers GPUs in PCI bus order, so its index is CUDA's under
-# CUDA_DEVICE_ORDER=PCI_BUS_ID.
+# Isaac Sim 4.5's Kit rejected every GPU with CUDA_VISIBLE_DEVICES set, in UUID and index form
+# alike (118's smokes; IsaacLab #2756), so it is unset and the terms cover both GPUs.
+unset CUDA_VISIBLE_DEVICES
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/nvidia_icd.json}
 mkdir -p "$out/$stage"
@@ -45,34 +47,35 @@ pids_on() {   # every process on GPU $1 (compute and graphics), one "pid:user:co
         echo "$p:$(ps -o user= -p "$p" 2>/dev/null | tr -d ' '):$(ps -o comm= -p "$p" 2>/dev/null)"
     done
 }
+gpus() {      # every GPU's UUID; fails when the query fails or the list is not EXPECT_GPUS long
+    local l; l=$(nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null) || return 1
+    [ "$(grep -c . <<<"$l")" = "$EXPECT_GPUS" ] || return 1
+    echo "$l"
+}
+pids_all() {  # every process on every GPU, "pid:user:comm" a line; fails as gpus/pids_on fail
+    local u g; g=$(gpus) || return 1
+    for u in $g; do pids_on "$u" || return 1; done
+}
 XORG='^[0-9]+:(root:Xorg|gdm:Xorg|gdm:gnome-shell)$'   # display processes, exact owner:comm
-busy() {      # anything but Xorg on our GPU (before a launch); "query-failed" when the query fails
-    local l; l=$(pids_on "$GPU_UUID") || { echo query-failed; return; }
-    grep -v -E "^$|$XORG" <<<"$l" | tr '\n' ' ' || true
+busy() {      # anything but Xorg on any GPU (before a launch); "query-failed" when a query fails
+    local l; l=$(pids_all) || { echo query-failed; return; }
+    grep -v -E "^$|$XORG" <<<"$l" | sort -u | tr '\n' ' ' || true
 }
 in_group() {  # the "pid:user:comm" lines (stdin) whose pid is in process group $1
     local x; while IFS= read -r x; do
         [ -n "$x" ] && [ "$(ps -o pgid= -p "${x%%:*}" 2>/dev/null | tr -d ' ')" = "$1" ] && echo "$x"
     done; return 0
 }
-exempt() {    # the display processes on our GPU now (logged at each launch)
-    local l; l=$(pids_on "$GPU_UUID") || return 0
-    grep -E "$XORG" <<<"$l" | tr '\n' ' ' || true
+exempt() {    # the display processes on the GPUs now (logged at each launch)
+    local l; l=$(pids_all) || return 0
+    grep -E "$XORG" <<<"$l" | sort -u | tr '\n' ' ' || true
 }
-others() {    # during a run in group $1: anything on our GPU outside that group but Xorg
-    # (another job of the same Unix user counts too: the terms are about who shares the GPU)
-    local l; l=$(pids_on "$GPU_UUID") || { echo query-failed; return; }
-    grep -v -E "^$|$XORG" <<<"$l" | grep -v -F -x -f <(in_group "$1" <<<"$l") | tr '\n' ' ' || true
+others() {    # during a run in group $1: anything on any GPU outside that group but Xorg
+    # (another job of the same Unix user counts too: the terms are about who shares the GPUs)
+    local l; l=$(pids_all) || { echo query-failed; return; }
+    grep -v -E "^$|$XORG" <<<"$l" | grep -v -F -x -f <(in_group "$1" <<<"$l") | sort -u | tr '\n' ' ' || true
 }
-ours_elsewhere() {   # processes of run group $1 on any GPU but ours
-    local u l
-    for u in $(nvidia-smi --query-gpu=uuid --format=csv,noheader); do
-        [ "$u" = "$GPU_UUID" ] && continue
-        l=$(pids_on "$u") || continue
-        in_group "$1" <<<"$l" | tr '\n' ' '
-    done
-}
-wait_free() {   # FREE_S continuous seconds with nothing but Xorg on the GPU, rechecked at launch
+wait_free() {   # FREE_S continuous seconds with nothing but Xorg on any GPU, rechecked at launch
     local since="" now b
     while :; do
         now=$(date +%s); b=$(busy)
@@ -82,7 +85,7 @@ wait_free() {   # FREE_S continuous seconds with nothing but Xorg on the GPU, re
             [ -n "$since" ] || since=$now
             if (( now - since >= FREE_S )); then
                 b=$(busy)
-                [ -z "$b" ] && { say "gpu free since $(date -d @"$since" -Is), recheck clean; display processes exempt: [$(exempt)]"; return 0; }
+                [ -z "$b" ] && { say "gpus [$(gpus | tr '\n' ' ')] free since $(date -d @"$since" -Is), recheck clean; display processes exempt: [$(exempt)]"; return 0; }
                 since=""; continue
             fi
         fi
@@ -98,10 +101,10 @@ watched() {   # <name> <log> <cmd...>
     say "$name: start pgid $pid"
     while kill -0 "$pid" 2>/dev/null; do
         sleep 15
-        o=$(others "$pid"); e=$(ours_elsewhere "$pid")
-        if [ -n "$o" ] || [ -n "$e" ]; then
+        o=$(others "$pid")
+        if [ -n "$o" ]; then
             kill -TERM -- "-$pid" 2>/dev/null || true; sleep 20; kill -KILL -- "-$pid" 2>/dev/null || true
-            say "$name: VOID other user [$o] ours elsewhere [$e]; pgid $pid stopped"
+            say "$name: VOID other user [$o]; pgid $pid stopped"
             return 90
         fi
     done
@@ -127,41 +130,16 @@ evaluate() {   # <name>
     watched "$1-eval" "$out/$stage/$1.eval.log" env -u DISPLAY "${ARGV[@]}" || return $?
     grep EVAL "$out/$stage/$1.eval.log" | cut -c1-400 | tee -a "$LOG"
 }
-gpu_index() {   # GPU_UUID's nvidia-smi index (PCI bus order), or nothing
-    nvidia-smi --query-gpu=index,uuid --format=csv,noheader 2>/dev/null \
-        | awk -F', ' -v u="$GPU_UUID" '$2 == u {print $1}'
-}
-set_gpu() {     # CUDA_VISIBLE_DEVICES = GPU_UUID's index, resolved now
-    local i; i=$(gpu_index)
-    [ -n "$i" ] || { say "STOP: $GPU_UUID is not among this host's GPUs"; return 3; }
-    export CUDA_VISIBLE_DEVICES=$i
-    say "gpu $GPU_UUID is index $i (CUDA_DEVICE_ORDER=PCI_BUS_ID, CUDA_VISIBLE_DEVICES=$i)"
-}
-cuda_check() {  # inside the slot, before Kit: CUDA sees exactly one device, and it is GPU_UUID
-    local line rc=0
-    line=$(GPU_UUID=$GPU_UUID timeout 60 "$PY" - 2>&1 <<'PY'
-import os, sys, torch
-n = torch.cuda.device_count()
-p = torch.cuda.get_device_properties(0) if n else None
-uuid = f"GPU-{p.uuid}" if p else ""
-print(f"CUDA devices={n} name={p.name if p else ''} uuid={uuid}")
-sys.exit(0 if n == 1 and uuid == os.environ["GPU_UUID"] else 1)
-PY
-) || rc=$?
-    say "cuda check: $(tail -1 <<<"$line") (exit $rc)"
-    [ "$rc" = 0 ] || { say "STOP: CUDA does not see $GPU_UUID alone"; return 3; }
-}
-one() {   # <name> <seed> <envs> <iterations>: wait, train, wait, eval
+one() {   # <name> <seed> <envs> <iterations> [noeval]: wait, train, wait, eval
     local name=$1 rc
     if [ -f "$out/$stage/$name.eval.json" ]; then say "$name: done already"; return 0; fi
     [ ! -e "$(run_dir "$name")" ] || { say "$name: $(run_dir "$name") exists from an earlier attempt; not reused"; return 3; }
     wait_free
-    set_gpu && cuda_check || return $?
-    train_argv "$@"
+    train_argv "$1" "$2" "$3" "$4"
     watched "$name-train" "$out/$stage/$name.train.log" env -u DISPLAY "${ARGV[@]}" \
         || { rc=$?; [ $rc = 90 ] && echo VOID > "$out/$stage/$name.VOID"; return $rc; }
+    [ "${5:-}" != noeval ] || return 0
     wait_free
-    set_gpu && cuda_check || return $?
     evaluate "$name" || { rc=$?; [ $rc = 90 ] && echo VOID > "$out/$stage/$name.eval.VOID"; return $rc; }
 }
 
@@ -180,16 +158,16 @@ PY
     ;;
 parse)   # no GPU, no Kit: the smoke's and seed 1's exact command lines through argparse alone
     "$PY" bench/p1/r1/dry_parse.py deps | tee -a "$LOG"
-    i=$(gpu_index); say "GPUINDEX $GPU_UUID -> ${i:-none} (CUDA_DEVICE_ORDER=PCI_BUS_ID; no CUDA started)"
-    [ -n "$i" ] || exit 3
-    for spec in "smoke 1 64 3" "seed1 1 1024 5000"; do
+    g=$(gpus) || { say "GPUS query failed or not $EXPECT_GPUS GPUs"; exit 3; }
+    say "GPUS [$(tr '\n' ' ' <<<"$g")] (CUDA_VISIBLE_DEVICES unset; no CUDA started)"
+    for spec in "smoke 1 64 1" "seed1 1 1024 5000"; do
         set -- $spec
         train_argv "$@"; "$PY" bench/p1/r1/dry_parse.py train "${ARGV[@]:1}" | tee -a "$LOG"
         eval_argv "$1";  "$PY" bench/p1/r1/dry_parse.py eval "${ARGV[@]:1}" | tee -a "$LOG"
     done
     ;;
-smoke)   # not counted: 3 iterations at 64 envs, then the eval on its model_0.pt
-    one smoke 1 64 3
+smoke)   # not counted: Kit up and one training iteration at 64 envs, then it stops; no eval
+    one smoke 1 64 1 noeval
     ;;
 seeds)
     say "seeds stage: fork $(git log -1 --format=%H), PREDICTION-R1 sha256 ${PRED_SHA:-unset}"
