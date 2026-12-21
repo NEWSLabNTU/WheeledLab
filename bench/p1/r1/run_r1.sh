@@ -40,6 +40,11 @@ KIT=(--kit_args=--/renderer/multiGpu/enabled=false)
 # Isaac Lab 2.0.2's AppLauncher goes headless only on --headless or HEADLESS=1, not on a missing
 # DISPLAY (smoke 3 started Kit's window and died in _wait_for_viewport, 118)
 HEAD=(--headless)
+# Our fork's startup() forces cameras on unless --no_cameras (the one deviation from upstream
+# a5017ce's startup): cameras bring in the rendering experience, replicator and the viewport,
+# whose RTX init segfaulted on 118's driver 615 (smoke 6). The drift task has no camera and
+# video is off, so this changes the Kit experience only, not the task, physics or training.
+CAM=(--no_cameras)
 
 pids_on() {   # every process on GPU $1 (compute and graphics), one "pid:user:comm" a line
     local q p; q=$(nvidia-smi -i "$1" -q -d PIDS 2>/dev/null) || return 1
@@ -115,12 +120,12 @@ watched() {   # <name> <log> <cmd...>
 run_dir() { echo "source/wheeledlab_rl/logs/p1r1-$tag-$stage-$1"; }
 # the exact command lines; the parse stage reads them through argparse alone
 train_argv() {   # <name> <seed> <envs> <iterations>
-    ARGV=("$PY" source/wheeledlab_rl/scripts/train_rl.py "${HEAD[@]}" "${KIT[@]}" -r RSS_DRIFT_CONFIG
+    ARGV=("$PY" source/wheeledlab_rl/scripts/train_rl.py "${HEAD[@]}" "${KIT[@]}" "${CAM[@]}" -r RSS_DRIFT_CONFIG
           train.log.no_wandb=True train.log.video=False agent.seed="$2" env_setup.num_envs="$3"
           train.num_iterations="$4" train.log.run_name="p1r1-$tag-$stage-$1")
 }
 eval_argv() {    # <name>
-    ARGV=("$PY" bench/p1/eval_drift.py "${HEAD[@]}" "${KIT[@]}" --run-path "$(run_dir "$1")"
+    ARGV=("$PY" bench/p1/eval_drift.py "${HEAD[@]}" "${KIT[@]}" "${CAM[@]}" --run-path "$(run_dir "$1")"
           --out "$out/$stage/$1.eval.json")
 }
 evaluate() {   # <name>

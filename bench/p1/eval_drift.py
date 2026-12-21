@@ -35,8 +35,9 @@ before R0. The bar, the horizon and the per-env tests are unchanged.
 (the agent config is rsl-rl 2.x's already); the start reads use `root_physx_view` (torch, not
 warp), `get_masses()` for the randomised masses, the link names for the shapes (Lab 2.0.2
 has no shape names; the drift car has one shape per link) and `data.joint_damping`. No logic,
-horizon, threshold or default seed changed. Upstream's startup forces cameras on; the
-drift task has no camera, so that changes speed only.
+horizon, threshold or default seed changed. Upstream's startup forces cameras on; R1
+passes our fork's --no_cameras (the drift task has no camera), which changes the Kit
+experience only.
 """
 from wheeledlab_rl.startup import startup
 import argparse
