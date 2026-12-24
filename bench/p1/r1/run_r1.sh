@@ -5,7 +5,7 @@
 # Upstream's runner saves every 50 iterations and not at the end, so the last is model_4950.pt
 # (11-28's rsl-rl 5 runner saved model_4999.pt); upstream writes no training curves with wandb off.
 #
-#   bash bench/p1/r1/run_r1.sh check|parse|smoke|seeds <out-dir>
+#   bash bench/p1/r1/run_r1.sh check|parse|smoke|evalsmoke|seeds <out-dir>
 #
 # The GPU terms (the host's user's, option A): CUDA_VISIBLE_DEVICES is left unset, so Kit may
 # use every GPU, and the terms cover all of them (EXPECT_GPUS, default 2: GPU0 and GPU1). A run
@@ -25,14 +25,27 @@
 # wandb 0.12 imports pkg_resources, which setuptools removed in 82.0.0; and sentry-sdk==2.78.0,
 # because wandb 0.12 uses sentry_sdk.Hub, which sentry-sdk removed in 3.0.0. The check stage
 # (CPU only) imports every module train and eval load (import_sweep.py) and runs pip check.
+# Training passes only with its last checkpoint and the final progress bar at N/N
+# (iter_check.py bar): upstream prints no "Learning iteration" line and saves at 4950, not at
+# the end, so the checkpoint alone does not show that iterations 4951-4999 ran.
+# The seeds stage's attempts (the R1 seeds plan, approved 2026-12-24): a VOID run (training or
+# eval) is moved aside as <name>-voidN (eval: <name>-eval-voidN), never deleted, and rerun from
+# iteration 0 under the same seed; it does not count. A training that fails otherwise (a crash,
+# no checkpoint, no final bar, or one found unfinished at a restart) is moved aside as
+# <name>-failN and rerun once from 0; a second failure of the seed stops the stage. A training
+# that passed is never rerun: a failed eval is moved aside as <name>-eval-failN and only the eval
+# reruns, once. evalsmoke (not counted) evaluates the smoke's model_0.pt, with the smoke's
+# out-dir, and checks the record holds all 32 envs (iter_check.py eval).
+# RUN_R1_LIB=1 defines the functions and runs no stage (the tests, test_run_r1.py).
 set -euo pipefail
-stage=${1:?usage: run_r1.sh check|parse|smoke|seeds <out-dir>}
+stage=${1:?usage: run_r1.sh check|parse|smoke|evalsmoke|seeds <out-dir>}
 out=${2:?usage: run_r1.sh <stage> <out-dir>}
 EXPECT_GPUS=${EXPECT_GPUS:-2}
 PY=${PY:-/var/tmp/aeon/isaac-sim-4.5/venv/bin/python}
 FREE_S=${FREE_S:-600}
 SAVE_EVERY=50   # upstream's save_interval (drifting/config/agents/mushr/rsl_rl_ppo_cfg.py)
-here=$(cd "$(dirname "$0")/../../.." && pwd)        # the WheeledLab checkout
+RUNS_ROOT=${RUNS_ROOT:-source/wheeledlab_rl/logs}   # where the trainer writes its runs (tests move it)
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)        # the WheeledLab checkout
 cd "$here"
 export OMNI_KIT_ACCEPT_EULA=YES PYTHONNOUSERSITE=1
 # Isaac Sim 4.5's Kit rejected every GPU with CUDA_VISIBLE_DEVICES set, in UUID and index form
@@ -126,7 +139,7 @@ watched() {   # <name> <log> <cmd...>
     say "$name: end exit $e"
     return "$e"
 }
-run_dir() { echo "source/wheeledlab_rl/logs/p1r1-$tag-$stage-$1"; }
+run_dir() { echo "$RUNS_ROOT/p1r1-$tag-${RUN_STAGE:-$stage}-$1"; }
 # the exact command lines; the parse stage reads them through argparse alone
 train_argv() {   # <name> <seed> <envs> <iterations>
     ARGV=("$PY" source/wheeledlab_rl/scripts/train_rl.py "${HEAD[@]}" "${KIT[@]}" "${CAM[@]}" -r RSS_DRIFT_CONFIG
@@ -150,24 +163,60 @@ why() {      # <log>: the first error line a script left, or that there was none
     [ -n "$l" ] || l=$(grep -m1 '^Traceback' "$1" 2>/dev/null | cut -c1-200 || true)
     echo "first error: ${l:-none found}"
 }
-trained() {  # <name> <iterations>: the trainer's last checkpoint exists
+trained() {  # <name> <iterations>: the trainer's last checkpoint exists and its final bar reads N/N
     local ck; ck="$(run_dir "$1")/models/model_$(( ($2 - 1) / SAVE_EVERY * SAVE_EVERY )).pt"
-    [ -s "$ck" ] || { say "$1-train: FAIL exit 0 but no $ck; $(why "$out/$stage/$1.train.log")"; return 4; }
-    say "$1-train: ok, $ck"
+    [ -s "$ck" ] || { say "$1-train: FAIL no $ck; $(why "$out/$stage/$1.train.log")"; return 4; }
+    local it; it=$("$PY" bench/p1/r1/iter_check.py bar "$out/$stage/$1.train.log" "$2") \
+        || { say "$1-train: FAIL $it; $(why "$out/$stage/$1.train.log")"; return 4; }
+    say "$1-train: ok, $ck; $it"
 }
-one() {   # <name> <seed> <envs> <iterations> [noeval]: wait, train, wait, eval
+aside() {    # <name> <void|fail|eval-void|eval-fail>: move this attempt to <name>-<kind>N, never delete
+    local name=$1 kind=$2 n=1 rd f dst
+    rd=$(run_dir "$name")
+    while [ -e "$out/$stage/$name-$kind$n" ] || [ -e "$rd-$kind$n" ]; do n=$((n + 1)); done
+    dst=$out/$stage/$name-$kind$n
+    mkdir -p "$dst"
+    if [[ $kind != eval-* ]]; then
+        [ ! -e "$rd" ] || mv "$rd" "$rd-$kind$n"
+        for f in "$out/$stage/$name".train.log* "$out/$stage/$name".VOID; do [ ! -e "$f" ] || mv "$f" "$dst/"; done
+    fi
+    for f in "$out/$stage/$name".eval.*; do [ ! -e "$f" ] || mv "$f" "$dst/"; done
+    say "$name: $([[ $kind == *void ]] && echo VOID || echo failed), set aside as $name-$kind$n (kept, not counted)"
+}
+count() {    # <name> <kind>: how many <name>-<kind>N are kept
+    local d c=0; for d in "$out/$stage/$1-$2"[0-9]*; do [ -e "$d" ] && c=$((c + 1)); done; echo "$c"
+}
+one() {   # <name> <seed> <envs> <iterations> [noeval]: train (unless it passed), then eval
     local name=$1 rc
     if [ -f "$out/$stage/$name.eval.json" ]; then say "$name: done already"; return 0; fi
-    [ ! -e "$(run_dir "$name")" ] || { say "$name: $(run_dir "$name") exists from an earlier attempt; not reused"; return 3; }
-    wait_free
-    train_argv "$1" "$2" "$3" "$4"
-    watched "$name-train" "$out/$stage/$name.train.log" env -u DISPLAY "${ARGV[@]}" \
-        || { rc=$?; [ $rc = 90 ] && echo VOID > "$out/$stage/$name.VOID"; return $rc; }
-    trained "$name" "$4" || return 4
+    while :; do
+        if [ -e "$(run_dir "$name")" ]; then
+            if trained "$name" "$4"; then break; fi
+            say "$name: a training left by an earlier attempt did not pass"
+        else
+            wait_free
+            train_argv "$1" "$2" "$3" "$4"
+            rc=0; watched "$name-train" "$out/$stage/$name.train.log" env -u DISPLAY "${ARGV[@]}" || rc=$?
+            if [ "$rc" = 90 ]; then echo VOID > "$out/$stage/$name.VOID"; aside "$name" void; continue; fi
+            if trained "$name" "$4"; then break; fi
+        fi
+        aside "$name" fail
+        if [ "$(count "$name" fail)" -ge 2 ]; then say "$name: second failure; the stage stops"; return 5; fi
+        say "$name: rerun from iteration 0 (one rerun after a failure)"
+    done
     [ "${5:-}" != noeval ] || return 0
-    wait_free
-    evaluate "$name" || { rc=$?; [ $rc = 90 ] && echo VOID > "$out/$stage/$name.eval.VOID"; return $rc; }
+    while :; do
+        wait_free
+        rc=0; evaluate "$name" || rc=$?
+        [ "$rc" != 0 ] || return 0
+        if [ "$rc" = 90 ]; then echo VOID > "$out/$stage/$name.eval.VOID"; aside "$name" eval-void; continue; fi
+        aside "$name" eval-fail
+        if [ "$(count "$name" eval-fail)" -ge 2 ]; then say "$name: second eval failure; the stage stops"; return 5; fi
+        say "$name: the eval reruns (the training passed and is kept)"
+    done
 }
+
+[ "${RUN_R1_LIB:-}" != 1 ] || return 0
 
 case $stage in
 check)   # CPU only (CUDA hidden, no Kit): versions, the import sweep, pip check; exits 1 on a FAIL
@@ -201,6 +250,19 @@ parse)   # no GPU, no Kit: the smoke's and seed 1's exact command lines through 
     ;;
 smoke)   # not counted: Kit up and one training iteration at 64 envs, then it stops; no eval
     one smoke 1 64 1 noeval && say "smoke: ok"
+    ;;
+evalsmoke)   # not counted: eval_drift.py on the smoke's model_0.pt; run it with the smoke's out-dir
+    RUN_STAGE=smoke
+    rd=$(run_dir smoke)
+    [ -s "$rd/models/model_0.pt" ] || { say "evalsmoke: no $rd/models/model_0.pt (run with the smoke's out-dir)"; exit 3; }
+    wait_free
+    rc=0; evaluate smoke || rc=$?
+    if [ "$rc" != 0 ]; then
+        [ "$rc" != 90 ] || echo VOID > "$out/$stage/smoke.eval.VOID"
+        say "evalsmoke: FAIL (exit $rc)"; exit 1
+    fi
+    "$PY" bench/p1/r1/iter_check.py eval "$out/$stage/smoke.eval.json" 32 | tee -a "$LOG" || { say "evalsmoke: FAIL"; exit 1; }
+    say "evalsmoke: ok"
     ;;
 seeds)
     say "seeds stage: fork $(git log -1 --format=%H), PREDICTION-R1 sha256 ${PRED_SHA:-unset}"
