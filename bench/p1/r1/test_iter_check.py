@@ -74,11 +74,48 @@ def test_a_count_in_other_text_is_not_a_bar():
     assert bar("loaded 5000/5000 assets\n", 5000)[0] is False
 
 
+FIXTURE = os.path.join(HERE, "fixtures", "evalsmoke1.eval.json")
+
+
+def real():
+    """evalsmoke attempt 1's record (118, 2026-12-24, smoke 8's model_0.pt), as eval_drift.py
+    wrote it; only run_path, a host path, is replaced. per_env.start is a dict: the per-env draws
+    are lists inside it, beside name lists that are not per env."""
+    with open(FIXTURE, encoding="utf-8") as f:
+        return json.load(f)
+
+
 def record(envs=32, n=None):
+    """The real record, cut to n values per env where envs says how many there should be."""
     n = envs if n is None else n
-    per = dict(laps=[3.1] * n, off=[False] * n, spun=[False] * n, slip_deg=[45.0] * n,
-               speed=[1.5] * n, start=[{}] * n)
-    return dict(envs=envs, checkpoint=0, share_clean=1.0, per_env=per)
+    r = real()
+    r["envs"] = envs
+
+    def cut(v):
+        return v[:n] + [v[0]] * max(0, n - len(v))
+    for k in iter_check.PER_ENV:
+        r["per_env"][k] = cut(r["per_env"][k])
+    st = r["per_env"]["start"]
+    for path in iter_check.start_per_env_paths(st):
+        d = st
+        for p in path[:-1]:
+            d = d[p]
+        d[path[-1]] = cut(d[path[-1]])
+    return r
+
+
+def test_the_real_record_passes():
+    ok, msg = iter_check.check_eval(real(), 32)
+    assert ok, msg
+    assert "32 envs" in msg
+
+
+def test_the_real_records_start_draws_are_found():
+    paths = {".".join(p) for p in iter_check.start_per_env_paths(real()["per_env"]["start"])}
+    assert paths == {"material.static", "material.dynamic", "material.restitution", "body_mass",
+                     "joint_damping", "actuator_damping.steering_joints", "actuator_damping.suspension",
+                     "actuator_damping.throttle_joints", "actuator_damping.passive_joints",
+                     "spawn_xy", "spawn_yaw"}
 
 
 def test_an_eval_record_with_every_env_passes():
@@ -92,8 +129,42 @@ def test_an_eval_record_missing_envs_fails():
     assert "laps" in msg
 
 
+@pytest.mark.parametrize("key", ["laps", "off", "spun", "slip_deg", "speed"])
+def test_each_measured_item_short_by_one_fails(key):
+    r = real()
+    r["per_env"][key] = r["per_env"][key][:31]
+    ok, msg = iter_check.check_eval(r, 32)
+    assert not ok and key in msg
+
+
+@pytest.mark.parametrize("path", [("material", "dynamic"), ("body_mass",), ("spawn_yaw",),
+                                  ("actuator_damping", "suspension")])
+def test_a_start_draw_short_by_one_fails(path):
+    r = real()
+    d = r["per_env"]["start"]
+    for p in path[:-1]:
+        d = d[p]
+    d[path[-1]] = d[path[-1]][:31]
+    ok, msg = iter_check.check_eval(r, 32)
+    assert not ok and path[-1] in msg
+
+
+@pytest.mark.parametrize("key", ["share_clean", "slip_deg_median", "speed_mean", "passed"])
+def test_a_record_without_a_bar_value_fails(key):
+    r = real()
+    del r[key]
+    ok, msg = iter_check.check_eval(r, 32)
+    assert not ok and key in msg
+
+
+def test_a_start_that_is_not_a_dict_fails():
+    r = real()
+    r["per_env"]["start"] = [{}] * 32
+    assert iter_check.check_eval(r, 32)[0] is False
+
+
 def test_an_eval_record_without_per_env_fails():
-    r = record()
+    r = real()
     del r["per_env"]
     assert iter_check.check_eval(r, 32)[0] is False
 
@@ -110,8 +181,7 @@ def test_the_command_line(tmp_path):
     p = run("bar", str(tmp_path / "missing.log"), "5000")
     assert p.returncode == 1 and "ITER FAIL" in p.stdout
     js = tmp_path / "smoke.eval.json"
-    js.write_text(json.dumps(record()))
-    p = run("eval", str(js), "32")
+    p = run("eval", FIXTURE, "32")
     assert p.returncode == 0 and p.stdout.startswith("EVALREC ok"), p.stdout + p.stderr
     js.write_text("{not json")
     p = run("eval", str(js), "32")
