@@ -25,7 +25,8 @@ import re
 import sys
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-BAR = re.compile(r"(\d+)/(\d+)\s+\[\s*\d")   # "n/N  [ 0:00:01": the count, then the elapsed time
+# "n/N  [ 0:00:01": the count, then the elapsed time; tqdm.rich writes 5000 as "5,000"
+BAR = re.compile(r"(\d[\d,]*)/(\d[\d,]*)\s+\[\s*\d")
 PER_ENV = ("laps", "off", "spun", "slip_deg", "speed")      # the measured items, per env
 BAR_KEYS = ("share_clean", "slip_deg_median", "speed_mean", "passed")
 START_PER_ENV = (("material", "static"), ("material", "dynamic"), ("material", "restitution"),
@@ -40,7 +41,7 @@ def check_bar(text, iterations):
         for m in BAR.finditer(line):
             pass
         if m:
-            last = (int(m.group(1)), int(m.group(2)))
+            last = (int(m.group(1).replace(",", "")), int(m.group(2).replace(",", "")))
     if last is None:
         return False, "no progress bar in the log"
     n, total = last

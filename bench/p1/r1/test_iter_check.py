@@ -74,6 +74,34 @@ def test_a_count_in_other_text_is_not_a_bar():
     assert bar("loaded 5000/5000 assets\n", 5000)[0] is False
 
 
+# seed1-fail1's line 205 on 118 (2026-12-24), verbatim: tqdm.rich writes counts past 999 with a
+# thousands separator, which the first BAR missed, failing two trainings that had completed
+SEED1_FAIL1_BAR = (
+    " 100% " + "\u2501" * 30 + " 5,000/5,000  [ 2:05:13 < 0:00:00 , 1 it/s ]\n"
+)
+
+
+def test_seed1_fail1s_real_bar_passes():
+    ok, msg = bar("Setting seed: 1\n" + SEED1_FAIL1_BAR + "[Warning] PhysX convex hull fallback\n", 5000)
+    assert ok, msg
+    assert msg == "5000/5000"
+
+
+def test_thousands_separators_and_plain_counts_both_parse():
+    assert bar(" 100% \u2501\u2501 5,000/5,000  [ 2:05:13 < 0:00:00 , 1 it/s ]\n", 5000)[0] is True
+    assert bar(SMOKE8_TAIL, 1) == (True, "1/1")
+
+
+def test_a_separated_run_cut_short_fails():
+    ok, msg = bar("  86% \u2501\u2501 4,321/5,000  [ 1:48:02 < 0:17:11 , 1 it/s ]\n", 5000)
+    assert not ok
+    assert "4321/5000" in msg
+
+
+def test_a_separated_count_in_other_text_is_not_a_bar():
+    assert bar("loaded 5,000/5,000 assets\n", 5000)[0] is False
+
+
 FIXTURE = os.path.join(HERE, "fixtures", "evalsmoke1.eval.json")
 
 
