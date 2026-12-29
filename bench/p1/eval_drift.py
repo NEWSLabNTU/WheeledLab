@@ -28,6 +28,11 @@ restitution) of every collision shape, every body's mass, every joint's damping 
 actuator's damping, with their names, and the spawn pose. Reading them changes nothing.
 `--seed` sets the env seed; by default it is the task configuration's (42), as every eval
 before R0. The bar, the horizon and the per-env tests are unchanged.
+
+094 P1 option A (a diagnostic): `--pin-friction MU` pins the startup wheel friction (static and
+dynamic) to MU for every env, and leaves the other draws as they were (drift_pins.py).
+`--focus 4,10,16,24,31` adds a `focus` block with those envs' results. Every env still runs. The
+output records the pin under `pins`; the bar and its verdict are computed as before.
 """
 from wheeledlab_rl.startup import startup
 import argparse
@@ -40,6 +45,10 @@ parser.add_argument("--seconds", type=float, default=30.0)
 parser.add_argument("--out", required=True)
 parser.add_argument("--seed", type=int, default=None,
                     help="the env seed (default: the task configuration's, 42)")
+parser.add_argument("--pin-friction", type=float, default=None,
+                    help="094 P1 option A: pin the startup wheel friction (static, dynamic) to this value")
+parser.add_argument("--focus", default=None,
+                    help="094 P1 option A: env indices to summarise apart, comma-separated (e.g. 4,10,16,24,31)")
 parser.add_argument("--run-config", default="RSS_DRIFT_CONFIG",
                     help="the run config, rebuilt by name: a pickled one is tied to its Isaac Lab release")
 simulation_app, args_cli = startup(parser=parser)
@@ -57,6 +66,7 @@ from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
 from rsl_rl.runners import OnPolicyRunner
 
 from wheeledlab_rl.utils import ClipAction
+import drift_pins
 from wheeledlab_tasks.drifting.mushr_drift_env_cfg import (
     CORNER_IN_RADIUS, CORNER_OUT_RADIUS, STRAIGHT, cart_off_track)
 
@@ -133,6 +143,8 @@ def main():
     env_cfg.episode_length_s = args_cli.seconds + 5.0   # no time-out inside the window
     if args_cli.seed is not None:
         env_cfg.seed = args_cli.seed
+    focus = drift_pins.parse_focus(args_cli.focus, args_cli.envs)
+    friction_pin = drift_pins.pin_friction(env_cfg, args_cli.pin_friction)
     env = gym.make(task, cfg=env_cfg)
     env.action_space.low, env.action_space.high = -1.0, 1.0
     env = RslRlVecEnvWrapper(ClipAction(env))
@@ -196,6 +208,10 @@ def main():
         per_env=dict(laps=laps.tolist(), off=off.tolist(), spun=spun.tolist(),
                      slip_deg=slip_deg.tolist(), speed=mean_speed.tolist(), start=start),
     )
+    if friction_pin is not None:
+        res["pins"] = {"friction": friction_pin}
+    if focus:
+        res["focus"] = drift_pins.focus_summary(res["per_env"], focus, BAR["laps"])
     res["passed"] = bool(res["share_clean"] >= BAR["share_clean"] and res["slip_deg_median"] >= BAR["slip_deg"]
                          and res["speed_mean"] >= BAR["speed"])
     os.makedirs(os.path.dirname(os.path.abspath(args_cli.out)), exist_ok=True)
